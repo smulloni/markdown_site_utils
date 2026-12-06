@@ -1,6 +1,8 @@
 import datetime
 import json
 import os
+import pathlib
+import subprocess
 import tomllib
 
 import markdown2
@@ -16,10 +18,69 @@ DATA_SEPS = {
     "---": ("---", yaml.safe_load),
 }
 
+LAST_MOD_SOURCES = ("mtime", "git")
+
+
+class GitHistoryError(RuntimeError):
+    """Raised when last_mod="git" but no full git history is available."""
+
 
 def _getmtime(path):
     mtime = os.path.getmtime(path)
     return datetime.datetime.fromtimestamp(mtime, tz=datetime.UTC)
+
+
+def _git(data_dir, *args):
+    try:
+        result = subprocess.run(
+            ["git", "-C", data_dir, *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            check=True,
+        )
+    except FileNotFoundError as exc:
+        raise GitHistoryError("git is not installed") from exc
+    except subprocess.CalledProcessError as exc:
+        raise GitHistoryError(
+            f"git {args[0]} failed in {data_dir}: {exc.stderr.strip()}"
+        ) from exc
+    return result.stdout
+
+
+def _git_commit_times(data_dir):
+    """Map each file under data_dir that git has history for (as a POSIX path
+    relative to data_dir) to the committer time of the last commit that
+    changed it, as an aware UTC datetime."""
+    if _git(data_dir, "rev-parse", "--is-shallow-repository").strip() == "true":
+        raise GitHistoryError(
+            f"{data_dir} is in a shallow clone; its commit dates would be wrong. "
+            "Fetch full history (git fetch --unshallow)."
+        )
+    # %x00 marks each commit's line, so it can't be confused with a path.
+    # --relative makes paths relative to data_dir; quotePath=false keeps
+    # non-ASCII names unescaped.
+    log = _git(
+        data_dir,
+        "-c",
+        "core.quotePath=false",
+        "log",
+        "--relative",
+        "--name-only",
+        "--no-renames",
+        "--format=%x00%ct",
+        "--",
+        ".",
+    )
+    times = {}
+    when = None
+    for line in log.splitlines():
+        if line.startswith("\0"):
+            when = datetime.datetime.fromtimestamp(int(line[1:]), tz=datetime.UTC)
+        elif line:
+            # Newest commits come first, so the first sighting wins.
+            times.setdefault(line, when)
+    return times
 
 
 def _getlisting(dir):
@@ -79,8 +140,28 @@ CONFIG_FILES = (
 
 
 class DB:
-    def __init__(self, data_dir):
+    def __init__(self, data_dir, last_mod="mtime"):
+        """`last_mod` chooses where `last_mod` values come from: "mtime" (the
+        file's modification time) or "git" (the committer time of the last
+        commit that changed the file; files git doesn't track fall back to
+        their mtime). Git history is read once, on first use, per DB."""
+        if last_mod not in LAST_MOD_SOURCES:
+            raise ValueError(
+                f"last_mod must be one of {LAST_MOD_SOURCES}, not {last_mod!r}"
+            )
         self.data_dir = data_dir
+        self.last_mod_source = last_mod
+        self._commit_times = None
+
+    def _last_mod(self, fs_path):
+        if self.last_mod_source == "git":
+            if self._commit_times is None:
+                self._commit_times = _git_commit_times(self.data_dir)
+            rel = pathlib.Path(os.path.relpath(fs_path, self.data_dir)).as_posix()
+            when = self._commit_times.get(rel)
+            if when is not None:
+                return when
+        return _getmtime(fs_path)
 
     def get_config(self, path):
         """Return hierarchically overrideable configuration,
@@ -120,15 +201,17 @@ class DB:
             if listing is None:
                 listing = _getlisting(file_path)
             index_path = os.path.join(file_path, "index.md")
-            # Use the index file's mtime, as get_data("<dir>/index") would;
+            # Use the index file's time, as get_data("<dir>/index") would;
             # fall back to the directory's mtime if there is no index file.
-            mtime = _getmtime(index_path if os.path.exists(index_path) else file_path)
+            mtime = self._last_mod(
+                index_path if os.path.exists(index_path) else file_path
+            )
             file_path = index_path
         else:
             file_path += ".md"
             if not os.path.exists(file_path):
                 return {}
-            mtime = _getmtime(file_path)
+            mtime = self._last_mod(file_path)
         if os.path.basename(file_path) == "index.md" and not os.path.exists(file_path):
             data = {"content": ""}
         else:

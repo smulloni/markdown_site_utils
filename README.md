@@ -68,10 +68,11 @@ raised. If nothing exists at the path, an empty dict is returned.
 The returned dict contains the file's metadata, plus these keys:
 
 - `content`: the Markdown rendered to HTML, as a `markupsafe.Markup` string
-- `last_mod`: the modification time of the Markdown file, as a timezone-aware
-  `datetime` in UTC. For a directory this is the time of its `index.md` (the
-  same value `get_data("/node/leaf/index")` returns), or of the directory
-  itself if it has no `index.md`
+- `last_mod`: when the Markdown file last changed, as a timezone-aware
+  `datetime` in UTC (by default its modification time; see "Dates from git"
+  below). For a directory this is the time of its `index.md` (the same value
+  `get_data("/node/leaf/index")` returns), or of the directory itself if it
+  has no `index.md`
 - `path`: the normalized path, with a leading slash
 - `id`: the last component of the path, or `"index"` for the root
 - `listing`: for a directory, a `(subdirectories, pages)` tuple of sorted
@@ -82,11 +83,36 @@ directory beneath it, keyed by path relative to the data directory (without a
 leading slash; the root is `""`). It raises `mdsite.PathConflict` if any
 directory in the tree conflicts with a file.
 
+### Dates from git
+
+File modification times depend on the checkout: a fresh clone stamps every
+file with the time of the clone. If the data directory is in a git
+repository, `last_mod` can come from its history instead:
+
+    mydb = mdsite.DB("/path/to/data/dir", last_mod="git")
+
+Then `last_mod` is the committer time of the last commit that changed the
+file, so it is the same in every clone. Uncommitted edits don't change it.
+Files git has no history for (untracked files, or a directory without an
+`index.md`) fall back to their modification time.
+
+Git history is read once, on first use, by a single `git log`, and kept for
+the life of the `DB`; create a new `DB` to see later commits. If git isn't
+installed, the directory isn't in a repository, or the repository is a
+shallow clone (whose dates would be wrong), `mdsite.GitHistoryError` is
+raised. CI systems often clone shallowly by default; fetch full history
+there (for GitHub Actions, `fetch-depth: 0` on `actions/checkout`).
+
 The library also supports hierarchical configuration, also written in TOML,
 YAML, or JSON, stored in files called `config.{toml,yaml,json}` depending on the
 config language employed. `get_config(path)` merges the configuration found in
 the data directory and each directory along `path`, with deeper files
 overriding shallower ones.
+
+## Changes in 0.4.0
+
+- `DB(data_dir, last_mod="git")` takes `last_mod` from git history (see
+  "Dates from git"). The default, `last_mod="mtime"`, behaves as before.
 
 ## Upgrading to 0.3.0
 

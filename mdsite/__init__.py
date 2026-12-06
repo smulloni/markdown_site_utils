@@ -1,5 +1,5 @@
-from mdsite.data import DB, PathConflict
+from mdsite.data import DB, GitHistoryError, PathConflict
 
-__all__ = ["DB", "PathConflict"]
+__all__ = ["DB", "GitHistoryError", "PathConflict"]
 
-version = "0.3.0"
+version = "0.4.0"
